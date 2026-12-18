@@ -18,6 +18,7 @@
 #include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/interrupt.h>
+#include <linux/init.h>
 #include <linux/slab.h>
 #include <linux/sched.h>
 #include <linux/power_supply.h>
@@ -271,6 +272,9 @@ struct smbchg_chip {
 	unsigned long			first_aicl_seconds;
 	int				aicl_irq_count;
 	struct mutex			usb_status_lock;
+	struct mutex			land_dpdm_lock;
+	bool				land_offline_charger;
+	bool				land_dpdm_pending;
 	bool				hvdcp_3_det_ignore_uv;
 	struct completion		src_det_lowered;
 	struct completion		src_det_raised;
@@ -429,6 +433,16 @@ static const unsigned int smbchg_extcon_cable[] = {
 	EXTCON_USB_HOST,
 	EXTCON_NONE,
 };
+
+static bool land_charger_boot __ro_after_init;
+
+static int __init land_dpdm_boot_mode(char *mode)
+{
+	land_charger_boot = !strcmp(mode, "charger");
+	/* Do not consume androidboot.mode. */
+	return 0;
+}
+__setup("androidboot.mode=", land_dpdm_boot_mode);
 
 static int smbchg_debug_mask;
 module_param_named(
@@ -1536,7 +1550,7 @@ static struct power_supply *get_parallel_psy(struct smbchg_chip *chip)
 	return chip->parallel.psy;
 }
 
-static int smbchg_request_dpdm(struct smbchg_chip *chip, bool enable)
+static int __smbchg_request_dpdm(struct smbchg_chip *chip, bool enable)
 {
 	int rc = 0;
 
@@ -1575,6 +1589,46 @@ static int smbchg_request_dpdm(struct smbchg_chip *chip, bool enable)
 	}
 
 	return rc;
+}
+
+static int smbchg_update_dpdm(struct smbchg_chip *chip, bool enable,
+			      bool initial)
+{
+	int rc;
+
+	if (!chip->land_offline_charger)
+		return __smbchg_request_dpdm(chip, enable);
+
+	mutex_lock(&chip->land_dpdm_lock);
+	rc = __smbchg_request_dpdm(chip, enable);
+	if (!enable || !rc)
+		WRITE_ONCE(chip->land_dpdm_pending, false);
+	else if (initial && rc == -EPROBE_DEFER)
+		WRITE_ONCE(chip->land_dpdm_pending, true);
+	mutex_unlock(&chip->land_dpdm_lock);
+
+	return rc;
+}
+
+static int smbchg_request_dpdm(struct smbchg_chip *chip, bool enable)
+{
+	return smbchg_update_dpdm(chip, enable, false);
+}
+
+static void land_retry_dpdm(struct smbchg_chip *chip)
+{
+	if (!chip->land_offline_charger || !READ_ONCE(chip->land_dpdm_pending))
+		return;
+
+	/* Match the detach path: USB session lock before DP/DM lock. */
+	mutex_lock(&chip->usb_status_lock);
+	mutex_lock(&chip->land_dpdm_lock);
+	if (chip->land_dpdm_pending && chip->usb_present &&
+	    !READ_ONCE(chip->hvdcp_3_det_ignore_uv) && is_usb_present(chip) &&
+	    !__smbchg_request_dpdm(chip, true))
+		WRITE_ONCE(chip->land_dpdm_pending, false);
+	mutex_unlock(&chip->land_dpdm_lock);
+	mutex_unlock(&chip->usb_status_lock);
 }
 
 static void smbchg_usb_update_online_work(struct work_struct *work)
@@ -3743,6 +3797,9 @@ static void smbchg_external_power_changed(struct power_supply *psy)
 				"Couldn't update charger configuration rc=%d\n",
 									rc);
 	}
+
+	/* A normal power-supply event may arrive after the PHY is ready. */
+	land_retry_dpdm(chip);
 
 	/* adjust vfloat */
 	smbchg_vfloat_adjust_check(chip);
@@ -6852,7 +6909,7 @@ static int determine_initial_status(struct smbchg_chip *chip)
 
 	if (chip->usb_present) {
 		pr_smb(PR_MISC, "setting usb dp=f dm=f\n");
-		smbchg_request_dpdm(chip, true);
+		smbchg_update_dpdm(chip, true, true);
 		handle_usb_insertion(chip);
 	} else {
 		handle_usb_removal(chip);
@@ -8304,6 +8361,9 @@ static int smbchg_probe(struct platform_device *pdev)
 	mutex_init(&chip->taper_irq_lock);
 	mutex_init(&chip->pm_lock);
 	mutex_init(&chip->usb_status_lock);
+	mutex_init(&chip->land_dpdm_lock);
+	chip->land_offline_charger = land_charger_boot &&
+		xiaomi_msm8937_mach_get() == XIAOMI_MSM8937_MACH_LAND;
 	device_init_wakeup(chip->dev, true);
 
 	rc = smbchg_parse_peripherals(chip);
