@@ -264,6 +264,7 @@ struct smbchg_chip {
 	unsigned long			land_case_retry;
 	unsigned int			land_case_level;
 	bool				land_case_stopped;
+	bool				land_case_usb_pending;
 	bool				land_case_enabled;
 	struct mutex			usb_set_online_lock;
 	struct mutex			pm_lock;
@@ -2807,6 +2808,8 @@ static bool land_case_attached(struct smbchg_chip *chip)
 	return READ_ONCE(chip->usb_present) || READ_ONCE(chip->dc_present);
 }
 
+static void land_case_retry_usb(struct smbchg_chip *chip);
+
 static void land_case_work(struct work_struct *work)
 {
 	struct smbchg_chip *chip = container_of(work, struct smbchg_chip,
@@ -2815,9 +2818,24 @@ static void land_case_work(struct work_struct *work)
 	unsigned int target = 4;
 	int temp, rc;
 
+	land_case_retry_usb(chip);
 	mutex_lock(&chip->land_case_lock);
 	if (!chip->land_case_enabled || !land_case_attached(chip))
 		goto out;
+
+	/* Do not release a guard whose assertion has yet to succeed. */
+	if (chip->land_case_usb_pending)
+		goto rearm;
+	if (chip->land_case_stopped &&
+	    (test_bit(LAND_USB_SUSPEND, &chip->land_case_retry) ||
+	     test_bit(LAND_DC_SUSPEND, &chip->land_case_retry))) {
+		rc = land_case_suspend_input(chip, true);
+		if (rc) {
+			dev_err_ratelimited(chip->dev,
+					    "case thermal: input stop failed: %d\n", rc);
+			goto rearm;
+		}
+	}
 
 	zone = thermal_zone_get_zone_by_name("case-therm-adc");
 	/*
@@ -2838,6 +2856,7 @@ static void land_case_work(struct work_struct *work)
 		dev_err_ratelimited(chip->dev, "case thermal: level %u failed: %d\n",
 				    target, rc);
 
+rearm:
 	if (land_case_attached(chip))
 		alarm_start_relative(&chip->land_case_alarm, ms_to_ktime(10000));
 out:
@@ -2856,19 +2875,19 @@ static enum alarmtimer_restart land_case_alarm(struct alarm *alarm, ktime_t now)
 	return ALARMTIMER_NORESTART;
 }
 
-/* Called before changing the cached input state, with land_case_lock held. */
-static void land_case_arm(struct smbchg_chip *chip)
+/* Assert the guard with land_case_lock held, even while unplugged. */
+static int land_case_arm(struct smbchg_chip *chip)
 {
 	int rc;
 
 	if (!chip->land_case_enabled)
-		return;
+		return 0;
 
-	/* Keep the guard armed while unplugged, not just after attach. */
 	rc = land_case_suspend_input(chip, true);
 	if (rc)
 		dev_err_ratelimited(chip->dev, "case thermal: input stop failed: %d\n",
 				    rc);
+	return rc;
 }
 
 static void land_case_event_locked(struct smbchg_chip *chip)
@@ -4885,37 +4904,64 @@ static void handle_usb_insertion(struct smbchg_chip *chip)
 	}
 }
 
+static void land_case_retry_usb(struct smbchg_chip *chip)
+{
+	if (!READ_ONCE(chip->land_case_usb_pending))
+		return;
+
+	/* Enter in the same order as the IRQ, before taking the case lock. */
+	mutex_lock(&chip->usb_status_lock);
+	mutex_lock(&chip->land_case_lock);
+	if (chip->land_case_enabled && chip->land_case_usb_pending &&
+	    is_usb_present(chip) && !land_case_arm(chip)) {
+		WRITE_ONCE(chip->land_case_usb_pending, false);
+		handle_usb_insertion(chip);
+		set_property_on_fg(chip, POWER_SUPPLY_PROP_STATUS,
+				   get_prop_batt_status(chip));
+	}
+	mutex_unlock(&chip->land_case_lock);
+	mutex_unlock(&chip->usb_status_lock);
+}
+
 static void update_usb_status(struct smbchg_chip *chip, bool usb_present, bool force)
 {
-	bool changed, land_case = smp_load_acquire(&chip->land_case_enabled);
+	bool changed, retry = false;
+	bool land_case = smp_load_acquire(&chip->land_case_enabled);
+	int rc;
 
 	mutex_lock(&chip->usb_status_lock);
 	/* Serialize the input transition with the thermal worker's release. */
 	if (land_case)
 		mutex_lock(&chip->land_case_lock);
 	changed = chip->usb_present != usb_present;
-	if (land_case && changed)
-		land_case_arm(chip);
-	if (force) {
-		chip->usb_present = usb_present;
-		chip->usb_present ? handle_usb_insertion(chip)
-			: handle_usb_removal(chip);
-		goto unlock;
+	if (land_case) {
+		retry = usb_present && chip->land_case_usb_pending;
+		if (changed || retry) {
+			rc = land_case_arm(chip);
+			WRITE_ONCE(chip->land_case_usb_pending, usb_present && rc);
+			if (usb_present && rc) {
+				/* Report the cable, but do not program its normal ICL. */
+				chip->usb_present = true;
+				if (changed)
+					schedule_work(&chip->usb_set_online_work);
+				goto unlock;
+			}
+		}
 	}
-	if (!chip->usb_present && usb_present) {
+	if (force || changed || retry) {
 		chip->usb_present = usb_present;
-		handle_usb_insertion(chip);
-	} else if (chip->usb_present && !usb_present) {
-		chip->usb_present = usb_present;
-		handle_usb_removal(chip);
+		if (usb_present)
+			handle_usb_insertion(chip);
+		else
+			handle_usb_removal(chip);
 	}
 
-	/* update FG */
-	set_property_on_fg(chip, POWER_SUPPLY_PROP_STATUS,
-			get_prop_batt_status(chip));
+	if (!force)
+		set_property_on_fg(chip, POWER_SUPPLY_PROP_STATUS,
+				   get_prop_batt_status(chip));
 unlock:
 	if (land_case) {
-		if (changed)
+		if (changed || retry)
 			land_case_event_locked(chip);
 		mutex_unlock(&chip->land_case_lock);
 	}
