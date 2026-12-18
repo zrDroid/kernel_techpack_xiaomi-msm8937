@@ -263,7 +263,6 @@ struct smbchg_chip {
 	struct work_struct		land_case_work;
 	unsigned long			land_case_retry;
 	unsigned int			land_case_level;
-	bool				land_case_connected;
 	bool				land_case_stopped;
 	bool				land_case_enabled;
 	struct mutex			usb_set_online_lock;
@@ -2734,13 +2733,18 @@ static int land_case_suspend_input(struct smbchg_chip *chip, bool suspend)
 	int usb, dc;
 
 	/*
-	 * A stop-to-charge transition must apply the winning ICL even
-	 * when vote() would short-circuit on an unchanged value.
+	 * Reapply the effective suspend result on transitions: another
+	 * client may already hold the same result after a failed write.
 	 */
-	if (suspend && !chip->land_case_stopped) {
-		chip->land_case_stopped = true;
-		set_bit(LAND_USB_ICL, &chip->land_case_retry);
-		set_bit(LAND_DC_ICL, &chip->land_case_retry);
+	if (suspend != chip->land_case_stopped) {
+		chip->land_case_stopped = suspend;
+		set_bit(LAND_USB_SUSPEND, &chip->land_case_retry);
+		set_bit(LAND_DC_SUSPEND, &chip->land_case_retry);
+		/* Apply both winning current limits before leaving a stop. */
+		if (suspend) {
+			set_bit(LAND_USB_ICL, &chip->land_case_retry);
+			set_bit(LAND_DC_ICL, &chip->land_case_retry);
+		}
 	}
 
 	usb = land_case_vote(chip, chip->usb_suspend_votable,
@@ -2749,8 +2753,6 @@ static int land_case_suspend_input(struct smbchg_chip *chip, bool suspend)
 		return usb;
 	dc = land_case_vote(chip, chip->dc_suspend_votable,
 			    LAND_DC_SUSPEND, suspend, 0);
-	if (!suspend && !usb && !dc)
-		chip->land_case_stopped = false;
 
 	return usb ? usb : dc;
 }
@@ -2854,6 +2856,32 @@ static enum alarmtimer_restart land_case_alarm(struct alarm *alarm, ktime_t now)
 	return ALARMTIMER_NORESTART;
 }
 
+/* Called before changing the cached input state, with land_case_lock held. */
+static void land_case_arm(struct smbchg_chip *chip)
+{
+	int rc;
+
+	if (!chip->land_case_enabled)
+		return;
+
+	/* Keep the guard armed while unplugged, not just after attach. */
+	rc = land_case_suspend_input(chip, true);
+	if (rc)
+		dev_err_ratelimited(chip->dev, "case thermal: input stop failed: %d\n",
+				    rc);
+}
+
+static void land_case_event_locked(struct smbchg_chip *chip)
+{
+	if (!chip->land_case_enabled)
+		return;
+
+	if (land_case_attached(chip))
+		queue_work(system_freezable_wq, &chip->land_case_work);
+	else
+		alarm_cancel(&chip->land_case_alarm);
+}
+
 static void land_case_event(struct smbchg_chip *chip)
 {
 	/* Pairs with the publication of the alarm, lock and work in probe. */
@@ -2861,21 +2889,7 @@ static void land_case_event(struct smbchg_chip *chip)
 		return;
 
 	mutex_lock(&chip->land_case_lock);
-	if (!chip->land_case_enabled)
-		goto out;
-
-	if (land_case_attached(chip)) {
-		if (!chip->land_case_connected &&
-		    land_case_suspend_input(chip, true))
-			dev_err_ratelimited(chip->dev,
-					    "case thermal: initial input stop failed\n");
-		chip->land_case_connected = true;
-		queue_work(system_freezable_wq, &chip->land_case_work);
-	} else {
-		chip->land_case_connected = false;
-		alarm_cancel(&chip->land_case_alarm);
-	}
-out:
+	land_case_event_locked(chip);
 	mutex_unlock(&chip->land_case_lock);
 }
 
@@ -4873,10 +4887,15 @@ static void handle_usb_insertion(struct smbchg_chip *chip)
 
 static void update_usb_status(struct smbchg_chip *chip, bool usb_present, bool force)
 {
-	bool changed;
+	bool changed, land_case = smp_load_acquire(&chip->land_case_enabled);
 
 	mutex_lock(&chip->usb_status_lock);
+	/* Serialize the input transition with the thermal worker's release. */
+	if (land_case)
+		mutex_lock(&chip->land_case_lock);
 	changed = chip->usb_present != usb_present;
+	if (land_case && changed)
+		land_case_arm(chip);
 	if (force) {
 		chip->usb_present = usb_present;
 		chip->usb_present ? handle_usb_insertion(chip)
@@ -4895,9 +4914,12 @@ static void update_usb_status(struct smbchg_chip *chip, bool usb_present, bool f
 	set_property_on_fg(chip, POWER_SUPPLY_PROP_STATUS,
 			get_prop_batt_status(chip));
 unlock:
+	if (land_case) {
+		if (changed)
+			land_case_event_locked(chip);
+		mutex_unlock(&chip->land_case_lock);
+	}
 	mutex_unlock(&chip->usb_status_lock);
-	if (changed)
-		land_case_event(chip);
 }
 
 static int otg_oc_reset(struct smbchg_chip *chip)
@@ -6575,20 +6597,27 @@ static irqreturn_t dcin_uv_handler(int irq, void *_chip)
 {
 	struct smbchg_chip *chip = _chip;
 	bool dc_present = is_dc_present(chip);
+	bool land_case = smp_load_acquire(&chip->land_case_enabled);
 
 	pr_smb(PR_STATUS, "chip->dc_present = %d dc_present = %d\n",
 			chip->dc_present, dc_present);
 
+	if (land_case)
+		mutex_lock(&chip->land_case_lock);
 	if (chip->dc_present != dc_present) {
-		/* dc changed */
+		if (land_case)
+			land_case_arm(chip);
 		chip->dc_present = dc_present;
 		if (chip->dc_psy_type != -EINVAL && chip->batt_psy)
 			power_supply_changed(chip->dc_psy);
 		smbchg_charging_status_change(chip);
 		smbchg_aicl_deglitch_wa_check(chip);
 		chip->vbat_above_headroom = false;
-		land_case_event(chip);
+		if (land_case)
+			land_case_event_locked(chip);
 	}
+	if (land_case)
+		mutex_unlock(&chip->land_case_lock);
 
 	return IRQ_HANDLED;
 }
@@ -6660,12 +6689,11 @@ static irqreturn_t usbin_uv_handler(int irq, void *_chip)
 	if (!(reg & USBIN_UV_BIT) && !(reg & USBIN_SRC_DET_BIT)) {
 		pr_smb(PR_MISC, "setting usb dp=f dm=f\n");
 		rc = smbchg_request_dpdm(chip, true);
-		if (rc < 0) {
+		if (rc < 0)
 			pr_err("Couldn't enable DP/DM for pulsing rc=%d\n", rc);
-			return rc;
-		}
 	}
 
+	/* Report the sampled USBIN edge even if the DP/DM request failed. */
 	if (reg & USBIN_UV_BIT)
 		complete_all(&chip->usbin_uv_raised);
 	else
@@ -7426,11 +7454,13 @@ static int smbchg_hw_init(struct smbchg_chip *chip)
 	if (rc < 0)
 		dev_err(chip->dev, "Couldn't read usb allowance rc=%d\n", rc);
 
-	/* unsuspend dc path, it could be suspended by the bootloader */
-	rc = smbchg_dc_suspend(chip, 0);
-	if (rc < 0) {
-		dev_err(chip->dev, "Couldn't unsuspend dc path= %d\n", rc);
-		return rc;
+	/* Do not override the land case-thermal guard during probe. */
+	if (!chip->land_case_stopped) {
+		rc = smbchg_dc_suspend(chip, 0);
+		if (rc < 0) {
+			dev_err(chip->dev, "Couldn't unsuspend dc path= %d\n", rc);
+			return rc;
+		}
 	}
 
 	if (chip->force_aicl_rerun) {
@@ -8207,6 +8237,7 @@ static void rerun_hvdcp_det_if_necessary(struct smbchg_chip *chip)
 
 static int smbchg_probe(struct platform_device *pdev)
 {
+	bool land = xiaomi_msm8937_mach_get() == XIAOMI_MSM8937_MACH_LAND;
 	int rc;
 	struct smbchg_chip *chip;
 	struct power_supply *typec_psy = NULL;
@@ -8362,8 +8393,7 @@ static int smbchg_probe(struct platform_device *pdev)
 	mutex_init(&chip->pm_lock);
 	mutex_init(&chip->usb_status_lock);
 	mutex_init(&chip->land_dpdm_lock);
-	chip->land_offline_charger = land_charger_boot &&
-		xiaomi_msm8937_mach_get() == XIAOMI_MSM8937_MACH_LAND;
+	chip->land_offline_charger = land_charger_boot && land;
 	device_init_wakeup(chip->dev, true);
 
 	rc = smbchg_parse_peripherals(chip);
@@ -8382,6 +8412,18 @@ static int smbchg_probe(struct platform_device *pdev)
 	if (rc < 0) {
 		dev_err(&pdev->dev, "Unable to parse DT nodes: %d\n", rc);
 		goto votables_cleanup;
+	}
+
+	if (land) {
+		mutex_init(&chip->land_case_lock);
+		INIT_WORK(&chip->land_case_work, land_case_work);
+		alarm_init(&chip->land_case_alarm, ALARM_BOOTTIME, land_case_alarm);
+		/* Inhibit both inputs before hardware init can enable charging. */
+		rc = land_case_suspend_input(chip, true);
+		if (rc) {
+			dev_err(chip->dev, "Unable to arm case thermal guard: %d\n", rc);
+			goto votables_cleanup;
+		}
 	}
 
 	rc = smbchg_regulator_init(chip);
@@ -8507,6 +8549,9 @@ static int smbchg_probe(struct platform_device *pdev)
 		}
 	}
 
+	/* Publish only after hardware and power supplies are ready. */
+	if (land)
+		smp_store_release(&chip->land_case_enabled, true);
 	rc = smbchg_request_irqs(chip);
 	if (rc < 0) {
 		dev_err(&pdev->dev, "Unable to request irqs rc = %d\n", rc);
@@ -8516,14 +8561,7 @@ static int smbchg_probe(struct platform_device *pdev)
 	rerun_hvdcp_det_if_necessary(chip);
 
 	update_usb_status(chip, is_usb_present(chip), false);
-	if (xiaomi_msm8937_mach_get() == XIAOMI_MSM8937_MACH_LAND) {
-		mutex_init(&chip->land_case_lock);
-		INIT_WORK(&chip->land_case_work, land_case_work);
-		alarm_init(&chip->land_case_alarm, ALARM_BOOTTIME, land_case_alarm);
-		/* Publish the initialized policy to the already live IRQs. */
-		smp_store_release(&chip->land_case_enabled, true);
-		land_case_event(chip);
-	}
+	land_case_event(chip);
 	dump_regs(chip);
 	dev_info(chip->dev,
 		"SMBCHG successfully probe Charger version=%s Revision DIG:%d.%d ANA:%d.%d batt=%d dc=%d usb=%d\n",
@@ -8538,6 +8576,7 @@ unregister_led_class:
 	if (chip->cfg_chg_led_support && chip->schg_version == QPNP_SCHG_LITE)
 		led_classdev_unregister(&chip->led_cdev);
 out:
+	land_case_stop(chip);
 	handle_usb_removal(chip);
 votables_cleanup:
 	if (chip->hvdcp_enable_votable)
