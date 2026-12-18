@@ -2760,7 +2760,8 @@ static bool land_offline_diag;
 static int __init land_offline_diag_mode(char *mode)
 {
 	land_offline_diag = !strcmp(mode, "charger");
-	return 1;
+	/* Observe the mode without consuming the command-line option. */
+	return 0;
 }
 __setup("androidboot.mode=", land_offline_diag_mode);
 
@@ -2778,7 +2779,7 @@ static void land_case_log_offline_icl(struct smbchg_chip *chip,
 {
 	struct votable *icl = chip->usb_icl_votable;
 	u16 usb = chip->usb_chgpth_base;
-	char voter[32];
+	char voter[48];
 	const char *client;
 	int icl_ma, aicl_ma = -ENODATA;
 	int idev, hvdcp, input, sts1, sts2, cmd, idx;
