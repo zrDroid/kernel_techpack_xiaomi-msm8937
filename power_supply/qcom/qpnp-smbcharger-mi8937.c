@@ -16,6 +16,7 @@
 #include <linux/gpio.h>
 #include <linux/errno.h>
 #include <linux/delay.h>
+#include <linux/init.h>
 #include <linux/module.h>
 #include <linux/interrupt.h>
 #include <linux/slab.h>
@@ -38,6 +39,7 @@
 #include <linux/rtc.h>
 #include <linux/alarmtimer.h>
 #include <linux/thermal.h>
+#include <linux/string.h>
 #include <linux/qpnp/qpnp-adc.h>
 #include <linux/batterydata-lib.h>
 #include <linux/of_batterydata.h>
@@ -265,6 +267,7 @@ struct smbchg_chip {
 	bool				land_case_connected;
 	bool				land_case_stopped;
 	bool				land_case_enabled;
+	bool			land_offline_logged;
 	struct mutex			usb_set_online_lock;
 	struct mutex			pm_lock;
 	/* aicl deglitch workaround */
@@ -2751,6 +2754,75 @@ static bool land_case_attached(struct smbchg_chip *chip)
 	return READ_ONCE(chip->usb_present) || READ_ONCE(chip->dc_present);
 }
 
+/* Temporary charger-mode diagnostic; use the existing case-thermal poll. */
+static bool land_offline_diag;
+
+static int __init land_offline_diag_mode(char *mode)
+{
+	land_offline_diag = !strcmp(mode, "charger");
+	/* Observe the mode without consuming the command-line option. */
+	return 0;
+}
+__setup("androidboot.mode=", land_offline_diag_mode);
+
+static int land_offline_read(struct smbchg_chip *chip, u16 addr)
+{
+	u8 val;
+	int rc;
+
+	rc = smbchg_read(chip, &val, addr, 1);
+	return rc ? rc : val;
+}
+
+static void land_case_log_offline_icl(struct smbchg_chip *chip,
+				      unsigned int level, int apply_rc)
+{
+	struct votable *icl = chip->usb_icl_votable;
+	u16 usb = chip->usb_chgpth_base;
+	char voter[48];
+	const char *client;
+	int icl_ma, aicl_ma = -ENODATA;
+	int idev, hvdcp, input, sts1, sts2, cmd, idx;
+
+	/* Called with land_case_lock held. Never arm an extra timer. */
+	if (!land_offline_diag || chip->land_offline_logged ||
+	    !READ_ONCE(chip->usb_present) ||
+	    ktime_to_ms(ktime_get_boottime()) < 30000)
+		return;
+
+	chip->land_offline_logged = true;
+	lock_votable(icl);
+	client = get_effective_client_locked(icl);
+	strscpy(voter, client ? client : "none", sizeof(voter));
+	icl_ma = get_effective_result_locked(icl);
+	unlock_votable(icl);
+
+	idev = land_offline_read(chip, chip->misc_base + IDEV_STS);
+	hvdcp = land_offline_read(chip, usb + USBIN_HVDCP_STS);
+	input = land_offline_read(chip, usb + INPUT_STS);
+	sts1 = land_offline_read(chip, usb + ICL_STS_1_REG);
+	sts2 = land_offline_read(chip, usb + ICL_STS_2_REG);
+	cmd = land_offline_read(chip, usb + CMD_IL);
+	if (sts1 >= 0 && !(sts1 & AICL_SUSP_BIT)) {
+		idx = sts1 & ICL_STS_MASK;
+		if (idx < chip->tables.usb_ilim_ma_len)
+			aicl_ma = chip->tables.usb_ilim_ma_table[idx];
+	}
+
+	dev_info(chip->dev,
+		 "LAND_OFFLINE_ICL apsd=%s supply_type=%d idev=%d hvdcp=%d input=%d "
+		 "icl_ma=%d voter=%s programmed_ma=%d "
+		 "aicl_ma=%d sts1=%d sts2=%d cmd=%d usb_suspend=%d "
+		 "suspend_vote=%d fcc_ma=%d case_level=%u apply_rc=%d\n",
+		 idev < 0 ? "read-error" : get_usb_type_name(get_type(idev)),
+		 READ_ONCE(chip->usb_supply_type), idev, hvdcp, input,
+		 icl_ma, voter, READ_ONCE(chip->usb_max_current_ma),
+		 aicl_ma, sts1, sts2, cmd,
+		 cmd < 0 ? cmd : !!(cmd & USBIN_SUSPEND_BIT),
+		 get_effective_result(chip->usb_suspend_votable),
+		 get_effective_result(chip->fcc_votable), level, apply_rc);
+}
+
 static void land_case_work(struct work_struct *work)
 {
 	struct smbchg_chip *chip = container_of(work, struct smbchg_chip,
@@ -2784,6 +2856,7 @@ static void land_case_work(struct work_struct *work)
 
 	if (land_case_attached(chip))
 		alarm_start_relative(&chip->land_case_alarm, ms_to_ktime(10000));
+	land_case_log_offline_icl(chip, target, rc);
 out:
 	mutex_unlock(&chip->land_case_lock);
 }
