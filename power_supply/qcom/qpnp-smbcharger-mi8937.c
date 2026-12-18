@@ -3759,7 +3759,8 @@ static void land_reconcile_offline_batt_charging(struct smbchg_chip *chip)
 		return;
 
 	/* Reapply the current election under its lock; never override a vote. */
-	rerun_election(votable);
+	if (rerun_election(votable))
+		clear_bit_unlock(0, &chip->land_offline_charge_retry);
 }
 
 static void smbchg_external_power_changed(struct power_supply *psy)
