@@ -2712,14 +2712,60 @@ enum land_case_vote {
 	LAND_USB_ICL, LAND_DC_ICL, LAND_USB_SUSPEND, LAND_DC_SUSPEND,
 };
 
+/*
+ * The case guard stopped USB input, not its programmed current limit.
+ * Verify the ordinary DCP high-current setting before forcing a replay:
+ * the ICL callback would otherwise compare against AICL while suspended.
+ */
+static bool land_case_usb_icl_verified(struct smbchg_chip *chip)
+{
+	struct votable *votable = chip->usb_icl_votable;
+	const char *client;
+	int icl_ma, index;
+	bool verified = false;
+	u8 cmd, cfg;
+
+	lock_votable(votable);
+	if (READ_ONCE(chip->usb_supply_type) != POWER_SUPPLY_TYPE_USB_DCP ||
+	    READ_ONCE(chip->parallel.current_max_ma))
+		goto out;
+
+	client = get_effective_client_locked(votable);
+	icl_ma = get_effective_result_locked(votable);
+	if (!client || !strcmp(client, HVDCP_ICL_VOTER) ||
+	    icl_ma <= SUSPEND_CURRENT_MA || icl_ma == CURRENT_100_MA ||
+	    is_client_vote_enabled(chip->usb_suspend_votable, USB_EN_VOTER))
+		goto out;
+
+	index = find_smaller_in_array(chip->tables.usb_ilim_ma_table,
+				      icl_ma, chip->tables.usb_ilim_ma_len);
+	if (index < 0 ||
+	    chip->tables.usb_ilim_ma_table[index] != chip->usb_max_current_ma)
+		goto out;
+
+	if (smbchg_read(chip, &cmd, chip->usb_chgpth_base + CMD_IL, 1) ||
+	    smbchg_read(chip, &cfg, chip->usb_chgpth_base + IL_CFG, 1))
+		goto out;
+
+	verified = (cmd & (USBIN_SUSPEND_BIT | USBIN_MODE_CHG_BIT)) ==
+		   (USBIN_SUSPEND_BIT | USBIN_HC_MODE) &&
+		   (cfg & USBIN_INPUT_MASK) == (index & USBIN_INPUT_MASK) &&
+		   READ_ONCE(chip->usb_supply_type) == POWER_SUPPLY_TYPE_USB_DCP;
+out:
+	unlock_votable(votable);
+	return verified;
+}
+
 static int land_case_vote(struct smbchg_chip *chip, struct votable *votable,
 			  enum land_case_vote id, bool enabled, int value)
 {
 	int rc;
 
 	rc = vote(votable, LAND_CASE_VOTER, enabled, value);
-	/* vote() caches its result even when the hardware callback fails. */
-	if (!rc && test_bit(id, &chip->land_case_retry))
+	/* A real callback error always requires a replay, not readback. */
+	if (!rc && (test_bit(id, &chip->land_case_retry) ||
+		    (id == LAND_USB_ICL && chip->land_case_stopped &&
+		     !land_case_usb_icl_verified(chip))))
 		rc = rerun_election(votable);
 	if (rc)
 		set_bit(id, &chip->land_case_retry);
@@ -2741,11 +2787,9 @@ static int land_case_suspend_input(struct smbchg_chip *chip, bool suspend)
 		chip->land_case_stopped = suspend;
 		set_bit(LAND_USB_SUSPEND, &chip->land_case_retry);
 		set_bit(LAND_DC_SUSPEND, &chip->land_case_retry);
-		/* Apply both winning current limits before leaving a stop. */
-		if (suspend) {
-			set_bit(LAND_USB_ICL, &chip->land_case_retry);
+		/* USB is verified or replayed when leaving the stop. */
+		if (suspend)
 			set_bit(LAND_DC_ICL, &chip->land_case_retry);
-		}
 	}
 
 	usb = land_case_vote(chip, chip->usb_suspend_votable,
