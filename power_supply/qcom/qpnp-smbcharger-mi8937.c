@@ -18,6 +18,7 @@
 #include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/interrupt.h>
+#include <linux/init.h>
 #include <linux/slab.h>
 #include <linux/sched.h>
 #include <linux/power_supply.h>
@@ -265,6 +266,7 @@ struct smbchg_chip {
 	bool				land_case_connected;
 	bool				land_case_stopped;
 	bool				land_case_enabled;
+	unsigned long			land_offline_charge_retry;
 	struct mutex			usb_set_online_lock;
 	struct mutex			pm_lock;
 	/* aicl deglitch workaround */
@@ -3722,6 +3724,45 @@ static void check_battery_type(struct smbchg_chip *chip)
 	}
 }
 
+static bool land_charger_boot __ro_after_init;
+
+static int __init land_charger_boot_mode(char *mode)
+{
+	land_charger_boot = !strcmp(mode, "charger");
+	/* Leave androidboot.mode available to the normal boot consumers. */
+	return 0;
+}
+__setup("androidboot.mode=", land_charger_boot_mode);
+
+static void land_reconcile_offline_batt_charging(struct smbchg_chip *chip)
+{
+	struct votable *votable = chip->battchg_suspend_votable;
+	int ready;
+	u8 cmd;
+
+	if (!land_charger_boot ||
+	    xiaomi_msm8937_mach_get() != XIAOMI_MSM8937_MACH_LAND ||
+	    test_bit(0, &chip->land_offline_charge_retry))
+		return;
+
+	if (get_property_from_fg(chip, POWER_SUPPLY_PROP_SOC_REPORTING_READY,
+				 &ready) || !ready ||
+	    !is_usb_present(chip) || !get_prop_batt_present(chip) ||
+	    get_effective_result(votable) != 0)
+		return;
+
+	if (smbchg_read(chip, &cmd, chip->bat_if_base + CMD_CHG_REG, 1) ||
+	    !(cmd & EN_BAT_CHG_BIT))
+		return;
+
+	if (test_and_set_bit(0, &chip->land_offline_charge_retry))
+		return;
+
+	/* Reapply the current election under its lock; never override a vote. */
+	if (rerun_election(votable))
+		clear_bit_unlock(0, &chip->land_offline_charge_retry);
+}
+
 static void smbchg_external_power_changed(struct power_supply *psy)
 {
 	struct smbchg_chip *chip = power_supply_get_drvdata(psy);
@@ -3742,6 +3783,8 @@ static void smbchg_external_power_changed(struct power_supply *psy)
 			pr_smb(PR_MISC,
 				"Couldn't update charger configuration rc=%d\n",
 									rc);
+		else
+			land_reconcile_offline_batt_charging(chip);
 	}
 
 	/* adjust vfloat */
