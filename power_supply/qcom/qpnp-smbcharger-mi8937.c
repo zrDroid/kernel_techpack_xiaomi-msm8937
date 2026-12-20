@@ -19,6 +19,7 @@
 #include <linux/module.h>
 #include <linux/interrupt.h>
 #include <linux/init.h>
+#include <linux/workqueue.h>
 #include <linux/slab.h>
 #include <linux/sched.h>
 #include <linux/power_supply.h>
@@ -265,6 +266,8 @@ struct smbchg_chip {
 	struct mutex			land_dpdm_lock;
 	bool				land_offline_charger;
 	bool				land_dpdm_pending;
+	struct delayed_work		land_dpdm_retry_work;
+	unsigned int			land_dpdm_retry_count;
 	bool				hvdcp_3_det_ignore_uv;
 	struct completion		src_det_lowered;
 	struct completion		src_det_raised;
@@ -1604,20 +1607,52 @@ static int smbchg_request_dpdm(struct smbchg_chip *chip, bool enable)
 	return smbchg_update_dpdm(chip, enable, false);
 }
 
-static void land_retry_dpdm(struct smbchg_chip *chip)
+#define LAND_DPDM_RETRY_DELAY_MS 500
+#define LAND_DPDM_RETRY_MAX 10
+
+static int land_retry_dpdm(struct smbchg_chip *chip)
 {
+	int rc = 0;
+
 	if (!chip->land_offline_charger || !READ_ONCE(chip->land_dpdm_pending))
-		return;
+		return 0;
 
 	/* Match the detach path: USB session lock before DP/DM lock. */
 	mutex_lock(&chip->usb_status_lock);
 	mutex_lock(&chip->land_dpdm_lock);
 	if (chip->land_dpdm_pending && chip->usb_present &&
-	    !READ_ONCE(chip->hvdcp_3_det_ignore_uv) && is_usb_present(chip) &&
-	    !__smbchg_request_dpdm(chip, true))
-		WRITE_ONCE(chip->land_dpdm_pending, false);
+	    !READ_ONCE(chip->hvdcp_3_det_ignore_uv) && is_usb_present(chip)) {
+		rc = __smbchg_request_dpdm(chip, true);
+		if (!rc) {
+			WRITE_ONCE(chip->land_dpdm_pending, false);
+			dev_info(chip->dev, "Offline DP/DM retry succeeded\n");
+		}
+	}
 	mutex_unlock(&chip->land_dpdm_lock);
 	mutex_unlock(&chip->usb_status_lock);
+
+	return rc;
+}
+
+static void land_dpdm_retry_work(struct work_struct *work)
+{
+	struct smbchg_chip *chip = container_of(to_delayed_work(work),
+				struct smbchg_chip, land_dpdm_retry_work);
+	int rc;
+
+	if (!READ_ONCE(chip->land_dpdm_pending))
+		return;
+
+	chip->land_dpdm_retry_count++;
+	rc = land_retry_dpdm(chip);
+	if (rc == -EPROBE_DEFER && READ_ONCE(chip->land_dpdm_pending)) {
+		if (chip->land_dpdm_retry_count < LAND_DPDM_RETRY_MAX)
+			queue_delayed_work(system_freezable_wq,
+				&chip->land_dpdm_retry_work,
+				msecs_to_jiffies(LAND_DPDM_RETRY_DELAY_MS));
+		else
+			dev_warn(chip->dev, "Offline DP/DM retry window expired\n");
+	}
 }
 
 static void smbchg_usb_update_online_work(struct work_struct *work)
@@ -8127,6 +8162,7 @@ static int smbchg_probe(struct platform_device *pdev)
 			smbchg_parallel_usb_en_work);
 	INIT_DELAYED_WORK(&chip->vfloat_adjust_work, smbchg_vfloat_adjust_work);
 	INIT_DELAYED_WORK(&chip->hvdcp_det_work, smbchg_hvdcp_det_work);
+	INIT_DELAYED_WORK(&chip->land_dpdm_retry_work, land_dpdm_retry_work);
 	init_completion(&chip->src_det_lowered);
 	init_completion(&chip->src_det_raised);
 	init_completion(&chip->usbin_uv_lowered);
@@ -8309,6 +8345,12 @@ static int smbchg_probe(struct platform_device *pdev)
 			chip->revision[ANA_MAJOR], chip->revision[ANA_MINOR],
 			get_prop_batt_present(chip),
 			chip->dc_present, chip->usb_present);
+	/* The PHY may become ready without another power-supply event. */
+	if (chip->land_offline_charger && READ_ONCE(chip->land_dpdm_pending)) {
+		dev_info(chip->dev, "Scheduling deferred offline DP/DM retry\n");
+		queue_delayed_work(system_freezable_wq, &chip->land_dpdm_retry_work,
+			msecs_to_jiffies(LAND_DPDM_RETRY_DELAY_MS));
+	}
 	return 0;
 
 unregister_led_class:
@@ -8344,6 +8386,7 @@ static int smbchg_remove(struct platform_device *pdev)
 {
 	struct smbchg_chip *chip = dev_get_drvdata(&pdev->dev);
 
+	cancel_delayed_work_sync(&chip->land_dpdm_retry_work);
 	debugfs_remove_recursive(chip->debug_root);
 
 	destroy_votable(chip->aicl_deglitch_short_votable);
@@ -8363,6 +8406,8 @@ static void smbchg_shutdown(struct platform_device *pdev)
 {
 	struct smbchg_chip *chip = dev_get_drvdata(&pdev->dev);
 	int rc;
+
+	cancel_delayed_work_sync(&chip->land_dpdm_retry_work);
 
 	if (!(chip->wa_flags & SMBCHG_RESTART_WA))
 		return;
